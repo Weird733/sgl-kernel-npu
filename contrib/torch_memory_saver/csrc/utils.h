@@ -2,7 +2,7 @@
 #include <acl/acl.h>
 #include <iostream>
 
-// #define TMS_DEBUG_LOG
+#define TMS_DEBUG_LOG
 
 // Cannot use pytorch (libc10.so) since LD_PRELOAD happens earlier than `import
 // torch` Thus copy from torch Macros.h
