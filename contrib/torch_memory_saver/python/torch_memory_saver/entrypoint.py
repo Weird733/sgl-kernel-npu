@@ -159,6 +159,7 @@ class _TorchMemorySaverImpl:
             # only be released after the memory region is resumed and empty_cache() is invoked.
             torch_npu._C._npu_releasePool(torch.npu.current_device(), pool.id)
             del pool
+            torch.npu.empty_cache()
         finally:
             self._binary_wrapper.cdll.tms_set_interesting_region(True)
 
@@ -176,3 +177,4 @@ def _sanity_checks():
         raise RuntimeError(
             "TorchMemorySaver is disabled for the current process because expandable_segments is not supported yet."
         )
+        
