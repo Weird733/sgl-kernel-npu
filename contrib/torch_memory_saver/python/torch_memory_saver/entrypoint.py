@@ -36,6 +36,7 @@ class TorchMemorySaver:
         capture_error_mode="global",
         tag: str = _TAG_DEFAULT,
         enable_cpu_backup: bool = False,
+        **kwargs,
     ):
         """Similar to `torch.cuda.graph`, but ensures memory in it to be pauseable."""
         self._ensure_initialized()
@@ -46,6 +47,7 @@ class TorchMemorySaver:
             capture_error_mode=capture_error_mode,
             tag=tag,
             enable_cpu_backup=enable_cpu_backup,
+            **kwargs
         ):
             yield
 
@@ -115,12 +117,13 @@ class _TorchMemorySaverImpl:
         capture_error_mode,
         tag: str,
         enable_cpu_backup: bool,
+        **kwargs,
     ):
         assert (
             self._hook_mode == "preload"
         ), "Only hook_mode=preload supports pauseable CUDA Graph currently"
         with torch.npu.graph(
-            cuda_graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode
+            cuda_graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode, **kwargs
         ):
             with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                 yield
@@ -177,4 +180,3 @@ def _sanity_checks():
         raise RuntimeError(
             "TorchMemorySaver is disabled for the current process because expandable_segments is not supported yet."
         )
-        
