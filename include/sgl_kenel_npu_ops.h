@@ -19,13 +19,15 @@ at::Tensor cache_loc_assign(const at::Tensor &req_indices,
                             const at::Tensor &token_pool,
                             const at::Tensor &start_offset,
                             const at::Tensor &end_offset,
-                            const at::Tensor &out_cache_loc);
+                            const at::Tensor &out_cache_loc,
+                            int64_t max_step);
 
 at::Tensor cache_loc_update(const at::Tensor &req_indices,
                             const at::Tensor &token_pool,
                             const at::Tensor &start_offset,
                             const at::Tensor &end_offset,
-                            const at::Tensor &out_cache_loc);
+                            const at::Tensor &out_cache_loc,
+                            int64_t max_step);
 
 bool assign_cache_op(at::Tensor &dst_tensor, const at::Tensor &src_tensor,
                      const at::Tensor &dst_start_idx,

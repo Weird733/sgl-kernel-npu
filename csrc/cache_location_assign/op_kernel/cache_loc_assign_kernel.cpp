@@ -21,6 +21,12 @@ constexpr int32_t BUFFER_NUM = 2;
 constexpr uint32_t ASSIGN_TO_POOL = 0;
 constexpr uint32_t RETRIEVE_FROM_POOL = 1;
 
+// Per-row contract: the caller passes max_step (tokens moved per row) through
+// the tiling data. The host validates `1 <= max_step <= MAX_STEP` and sizes
+// out_cache_loc as `batchSize * max_step`; every transfer below (token pool
+// copy in CopyIn, token pool write-back, cacheLoc GM read/write) is derived
+// from max_step, so no fixed-size over/under-transfer can occur.
+
 template <typename T>
 class CacheLocAssignKernel
 {
@@ -44,6 +50,7 @@ public:
         }
         this->rowSize = tempTilingGM->rowSize;
         this->reqInxBufferCount = tempTilingGM->reqInxBufferCount;
+        this->maxStep = tempTilingGM->maxStep;
         this->tokenCountAlignInt32 = tempTilingGM->tokenCountAlignInt32;
         this->offsetCountAlignInt64 = tempTilingGM->offsetCountAlignInt64;
         this->cacheLocCountAlignInt32 = tempTilingGM->cacheLocCountAlignInt32;
@@ -151,7 +158,7 @@ private:
             tokenPoolLocal.SetValue(j, cache);
         }
 
-        uint32_t tokenBytes = static_cast<uint32_t>(MAX_STEP * sizeof(int32_t));
+        uint32_t tokenBytes = static_cast<uint32_t>(this->maxStep * sizeof(int32_t));
         AscendC::DataCopyExtParams copyParams{1, tokenBytes, 0, 0, 0};
         AscendC::DataCopyPad(tokenPoolGM[reqIdx * this->rowSize + start], tokenPoolLocal, copyParams);
 
@@ -208,6 +215,7 @@ private:
     uint64_t tailOffset;
     uint64_t rowOffset;
     uint64_t rowSize;
+    uint64_t maxStep;
     uint64_t cacheLocSize;
 
     int64_t cacheIdxStart{0};
