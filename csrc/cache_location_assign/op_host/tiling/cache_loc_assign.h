@@ -26,6 +26,7 @@ struct AssignCacheTillingData {
     uint64_t reqInxBufferCount{0};
     uint64_t reqInxBufferSize{0};
 
+    uint64_t maxStep{0};
     uint64_t tokenCountAlignInt32{0};
     uint64_t tokenColAlignInt32{0};
 
@@ -37,6 +38,10 @@ struct AssignCacheTillingData {
     uint64_t cacheLocAlignInt32{0};
 };
 
+// Upper bound of the per-row token count this kernel handles in one call.
+// The host validates `1 <= max_step <= MAX_STEP` and derives every buffer
+// size (token transfer count, out_cache_loc tiling) from the caller-supplied
+// max_step — never from this constant.
 constexpr uint32_t MAX_STEP = 16;
 
 #endif  // CACHE_LOC_ASSIGN_TILING_H

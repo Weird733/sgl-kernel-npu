@@ -19,8 +19,8 @@
 namespace sglang {
 namespace npu_kernel {
 
-at::Tensor getTiling(const at::Tensor &reqPoolIndices, uint64_t rowSize, uint64_t poolSize, uint32_t &blockDim,
-                     bool isUpddate)
+at::Tensor getTiling(const at::Tensor &reqPoolIndices, uint64_t rowSize, uint64_t poolSize, uint64_t maxStep,
+                     uint32_t &blockDim, bool isUpddate)
 {
     auto batchSize = reqPoolIndices.sizes()[0];
     auto ascendcPlatform = platform_ascendc::PlatformAscendCManager::GetInstance();
@@ -39,6 +39,7 @@ at::Tensor getTiling(const at::Tensor &reqPoolIndices, uint64_t rowSize, uint64_
     tillingData->rowNumNoTail = batchSize / (tillingData->vcoreNum);
     tillingData->tailNum = batchSize % (tillingData->vcoreNum);
     tillingData->rowSize = rowSize;
+    tillingData->maxStep = maxStep;
 
     if (reqPoolIndices.options().dtype() == at::kInt) {
         tillingData->key = 1;
@@ -50,13 +51,13 @@ at::Tensor getTiling(const at::Tensor &reqPoolIndices, uint64_t rowSize, uint64_
         tillingData->reqInxBufferSize = tillingData->reqInxBufferCount * sizeof(int64_t);
     }
 
-    tillingData->tokenCountAlignInt32 = host_utils::alinInt32Count(MAX_STEP);
+    tillingData->tokenCountAlignInt32 = host_utils::alinInt32Count(maxStep);
     tillingData->tokenColAlignInt32 = tillingData->tokenCountAlignInt32 * sizeof(int32_t);
 
     tillingData->offsetCountAlignInt64 = host_utils::alinInt64Count(batchSize);
     tillingData->offsetColAlignInt64 = tillingData->offsetCountAlignInt64 * sizeof(int64_t);
 
-    tillingData->cacheLocSize = batchSize * MAX_STEP;
+    tillingData->cacheLocSize = batchSize * maxStep;
     tillingData->cacheLocCountAlignInt32 = host_utils::alinInt32Count(tillingData->cacheLocSize);
     tillingData->cacheLocAlignInt32 = tillingData->cacheLocCountAlignInt32 * sizeof(int32_t);
 
@@ -73,7 +74,7 @@ at::Tensor getTiling(const at::Tensor &reqPoolIndices, uint64_t rowSize, uint64_
 }
 
 HOST_API void checkParams(const at::Tensor &reqPoolIndices, const at::Tensor &tokenPool, const at::Tensor &startOffset,
-                          const at::Tensor &endOffset, const at::Tensor &outCacheLoc)
+                          const at::Tensor &endOffset, const at::Tensor &outCacheLoc, int64_t maxStep)
 {
     auto reqIdxType = reqPoolIndices.options().dtype();
     if ((reqIdxType != at::kInt && reqIdxType != at::kLong) || tokenPool.options().dtype() != at::kInt ||
@@ -83,16 +84,28 @@ HOST_API void checkParams(const at::Tensor &reqPoolIndices, const at::Tensor &to
             "Only support inputTensor combo1: int64, int32, int64, int64, int32; combo2: "
             "int32, int32, int64, int64, int32");
     }
+    if (maxStep < 1 || maxStep > MAX_STEP) {
+        throw std::invalid_argument("max_step must be in [1, " + std::to_string(MAX_STEP) + "], got " +
+                                    std::to_string(maxStep) +
+                                    " (the cache_loc_assign kernel handles at most MAX_STEP tokens per row)");
+    }
+    auto batchSize = reqPoolIndices.sizes()[0];
+    if (outCacheLoc.numel() < batchSize * static_cast<int64_t>(maxStep)) {
+        throw std::invalid_argument("out_cache_loc too small: needs at least batchSize * max_step = " +
+                                    std::to_string(batchSize * maxStep) + " elements, got " +
+                                    std::to_string(outCacheLoc.numel()));
+    }
 }
 
 HOST_API at::Tensor cache_loc_assign(const at::Tensor &reqPoolIndices, const at::Tensor &tokenPool,
                                      const at::Tensor &startOffset, const at::Tensor &endOffset,
-                                     const at::Tensor &outCacheLoc)
+                                     const at::Tensor &outCacheLoc, int64_t maxStep)
 {
-    checkParams(reqPoolIndices, tokenPool, startOffset, endOffset, outCacheLoc);
+    checkParams(reqPoolIndices, tokenPool, startOffset, endOffset, outCacheLoc, maxStep);
     uint32_t blockDim;
     uint32_t cacheAssignMode = 0;
-    at::Tensor tilingTensor = getTiling(reqPoolIndices, tokenPool.sizes()[1], tokenPool.sizes()[0], blockDim, false);
+    at::Tensor tilingTensor = getTiling(reqPoolIndices, tokenPool.sizes()[1], tokenPool.sizes()[0], maxStep, blockDim,
+                                        false);
 
     EXEC_KERNEL_CMD(cache_loc_assign, blockDim, reqPoolIndices, tokenPool, startOffset, endOffset, outCacheLoc,
                     tilingTensor, cacheAssignMode);
@@ -101,12 +114,13 @@ HOST_API at::Tensor cache_loc_assign(const at::Tensor &reqPoolIndices, const at:
 
 HOST_API at::Tensor cache_loc_update(const at::Tensor &reqPoolIndices, const at::Tensor &tokenPool,
                                      const at::Tensor &startOffset, const at::Tensor &endOffset,
-                                     const at::Tensor &outCacheLoc)
+                                     const at::Tensor &outCacheLoc, int64_t maxStep)
 {
-    checkParams(reqPoolIndices, tokenPool, startOffset, endOffset, outCacheLoc);
+    checkParams(reqPoolIndices, tokenPool, startOffset, endOffset, outCacheLoc, maxStep);
     uint32_t blockDim;
     uint32_t cacheAssignMode = 1;
-    at::Tensor tilingTensor = getTiling(reqPoolIndices, tokenPool.sizes()[1], tokenPool.sizes()[0], blockDim, true);
+    at::Tensor tilingTensor = getTiling(reqPoolIndices, tokenPool.sizes()[1], tokenPool.sizes()[0], maxStep, blockDim,
+                                        true);
 
     EXEC_KERNEL_CMD(cache_loc_assign, blockDim, reqPoolIndices, tokenPool, startOffset, endOffset, outCacheLoc,
                     tilingTensor, cacheAssignMode);
