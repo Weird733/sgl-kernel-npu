@@ -5,7 +5,6 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from sgl_kernel_npu.fla.utils import input_guard
 
 
 @triton.heuristics(
@@ -29,6 +28,9 @@ def fused_sigmoid_gating_delta_rule_update_npu_kernel(
     h0_source,
     h0_indices,
     cu_seqlens,
+    q_row_stride,
+    k_row_stride,
+    v_row_stride,
     scale,
     T,
     B: tl.constexpr,
@@ -70,9 +72,9 @@ def fused_sigmoid_gating_delta_rule_update_npu_kernel(
     for i_bhv in range(BHV):
         i_hv = i_nhv * BHV + i_bhv
         i_h = i_hv // (HV // H)
-        p_q = q + (bos * H + i_h) * K + o_k  # q + 0 ~ 127
-        p_k = k + (bos * H + i_h) * K + o_k  # k + 0 ~ 127
-        p_v = v + (bos * HV + i_hv) * V + o_v  # v + i_nh * 128 + 0 ~ 15 * 8 + 0 ~ 7
+        p_q = q + bos * q_row_stride + i_h * K + o_k  # q + 0 ~ 127
+        p_k = k + bos * k_row_stride + i_h * K + o_k  # k + 0 ~ 127
+        p_v = v + bos * v_row_stride + i_hv * V + o_v  # v + i_nh * 128 + 0 ~ 15 * 8 + 0 ~ 7
         p_b = b + bos * HV + i_hv
         p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
 
@@ -88,9 +90,9 @@ def fused_sigmoid_gating_delta_rule_update_npu_kernel(
 
         for i in range(T):
             # Load inputs
-            b_q = tl.load(p_q + i * H * K, mask=mask_k).to(tl.float32)  # 128 * float32
-            b_k = tl.load(p_k + i * H * K, mask=mask_k).to(tl.float32)  # 128 * float32
-            b_v = tl.load(p_v + i * HV * V, mask=mask_v).to(tl.float32)  # 64 * float32
+            b_q = tl.load(p_q + i * q_row_stride, mask=mask_k).to(tl.float32)  # 128 * float32
+            b_k = tl.load(p_k + i * k_row_stride, mask=mask_k).to(tl.float32)  # 128 * float32
+            b_v = tl.load(p_v + i * v_row_stride, mask=mask_v).to(tl.float32)  # 64 * float32
             b_b = tl.load(p_b + i * HV).to(tl.float32)
 
             # Compute sigmoid gating
@@ -166,7 +168,6 @@ def fused_sigmoid_gating_delta_rule_update_npu_kernel(
             tl.store(p_o + i * HV * V, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
 
-@input_guard
 def fused_sigmoid_gating_delta_rule_update_npu(
     A_log: torch.Tensor,
     a: torch.Tensor,
@@ -188,7 +189,23 @@ def fused_sigmoid_gating_delta_rule_update_npu(
     Fused triton implementation of sigmoid gating delta rule update.
     This function uses a single fused kernel that combines both sigmoid gating computation
     and the recurrent delta rule update for better performance.
+
+    v1 变更（GDN decode 优化方案B）：去掉 @input_guard 的全量 contiguous——
+    q/k/v 允许非连续视图（仅要求末维 stride==1），kernel 按传入的 token 行 stride
+    寻址，消去 decode 路径每层 3 份 q/k/v 拷贝；连续输入时寻址与原版完全一致
+    （逐 bit 等价，已由 resource/code/gdn_mamba/test_b 验证）。
     """
+    assert q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1
+    assert initial_state_source.is_contiguous()
+    a = a.contiguous()
+    b = b.contiguous()
+    A_log = A_log.contiguous()
+    dt_bias = dt_bias.contiguous()
+    if initial_state_indices is not None:
+        initial_state_indices = initial_state_indices.contiguous()
+    if cu_seqlens is not None:
+        cu_seqlens = cu_seqlens.contiguous()
+
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -222,6 +239,9 @@ def fused_sigmoid_gating_delta_rule_update_npu(
         h0_source=initial_state_source,
         h0_indices=initial_state_indices,
         cu_seqlens=cu_seqlens,
+        q_row_stride=q.stride(1),
+        k_row_stride=k.stride(1),
+        v_row_stride=v.stride(1),
         scale=scale,
         T=T,
         B=B,
