@@ -1,8 +1,7 @@
 #pragma once
 #include <acl/acl.h>
 #include <iostream>
-
-// #define TMS_DEBUG_LOG
+#include <unistd.h>
 
 // Cannot use pytorch (libc10.so) since LD_PRELOAD happens earlier than `import
 // torch` Thus copy from torch Macros.h
@@ -23,9 +22,26 @@
     }                                                                          \
   } while (false)
 
+#define ACL_ERROR_CHECK(EXPR)                                                  \
+  do {                                                                         \
+    aclError __result = (EXPR);                                                \
+    if (__result != ACL_SUCCESS) {                                             \
+      std::cerr << "[torch_memory_saver.cpp] aclError error: "                \
+                << __result << " file=" << __FILE__ << " func=" << __func__   \
+                << " line=" << __LINE__ << std::endl;                          \
+      exit(1);                                                                 \
+    }                                                                          \
+  } while (false)
+
 namespace CANNUtils {
+// On Ascend, physical memory just freed by aclrtFreePhysical may not be
+// immediately reusable by the driver (async return window), making a
+// re-allocation fail with 507899 (ACL_ERROR_RT_DRV_INTERNAL_ERROR,
+// drvRetCode=42). Recovery can take seconds; retry over a long window.
+// This only affects resume() (retry=true); fresh allocations (retry=false)
+// fail fast so a real OOM (207001) is reported immediately.
 static void cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
-                            int device) {
+                            int device, bool retry) {
   aclrtPhysicalMemProp prop = {};
   prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
   prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
@@ -34,7 +50,22 @@ static void cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
   prop.reserve = 0;
   prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
   aclError ret = aclrtMallocPhysical(alloc_handle, size, &prop, 0);
-  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMallocPhysical failed");
+  if (ret != ACL_SUCCESS && retry) {
+    for (int i = 0; i < 300 && ret != ACL_SUCCESS; ++i) {
+      usleep(100000);
+      ret = aclrtMallocPhysical(alloc_handle, size, &prop, 0);
+    }
+  }
+  if (ret != ACL_SUCCESS) {
+    size_t free_bytes = 0, total_bytes = 0;
+    aclrtGetMemInfo(ACL_HBM_MEM, &free_bytes, &total_bytes);
+    std::cerr << "[torch_memory_saver.cpp] aclrtMallocPhysical failed ret="
+              << ret << " size=" << size << " device=" << device
+              << " free=" << free_bytes << " total=" << total_bytes
+              << " file=" << __FILE__ << " func=" << __func__ << " line=" << __LINE__
+              << std::endl;
+    exit(1);
+  }
 }
 
 static int cann_ctx_get_device() {

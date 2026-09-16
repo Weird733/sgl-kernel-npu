@@ -64,9 +64,14 @@ void *tms_torch_malloc(ssize_t size, int device, aclrtStream stream) {
   SIMPLE_CHECK(thread_local_config.is_interesting_region(),
                "only support interesting region");
   void *ptr;
-  TorchMemorySaver::instance().malloc(&ptr, CANNUtils::cann_device_get(device),
-                                      size, thread_local_config.current_tag_,
-                                      thread_local_config.enable_cpu_backup());
+  aclError ret = TorchMemorySaver::instance().malloc(
+      &ptr, CANNUtils::cann_device_get(device), size,
+      thread_local_config.current_tag_,
+      thread_local_config.enable_cpu_backup());
+  if (ret != ACL_SUCCESS) {
+    // e.g. memory margin exceeded; let the torch_npu allocator raise OOM
+    return nullptr;
+  }
   return ptr;
 }
 
@@ -100,8 +105,24 @@ void tms_set_current_tag(const char *tag) {
   thread_local_config.current_tag_ = tag;
 }
 
+const char *tms_get_current_tag() {
+  return thread_local_config.current_tag_.c_str();
+}
+
+bool tms_get_enable_cpu_backup() {
+  return thread_local_config.enable_cpu_backup();
+}
+
 void tms_set_enable_cpu_backup(bool enable_cpu_backup) {
   thread_local_config.set_enable_cpu_backup(enable_cpu_backup);
+}
+
+void set_memory_margin_bytes(uint64_t value) {
+  TorchMemorySaver::instance().set_memory_margin_bytes(value);
+}
+
+uint8_t *tms_get_cpu_backup_pointer(const uint8_t *gpu_ptr, uint64_t size) {
+  return TorchMemorySaver::instance().get_cpu_backup_pointer(gpu_ptr, size);
 }
 
 void tms_pause(const char *tag) {

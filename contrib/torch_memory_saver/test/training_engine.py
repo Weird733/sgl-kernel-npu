@@ -49,32 +49,34 @@ def run(hook_mode: str):
 
         del tensor_in_disabled_region
 
-    """
-    Currently, the behavior in this scenario is inconsistent with the GPU version of                                        torch_memory_saver. The NPU memory allocated within the disable() context is not                                        released immediately; it will only be freed when torch.npu.empty_cache() is invoked.
-    Additionally, since empty_cache() takes effect for all memory pools, it is not                                          recommended to invoke it in the paused state, as this may corrupt the address
-    spaces that have already been paused.
-
-    Expected (GPU): mem_after_exit_disable <= mem_after_pause + 10 * 1024 ** 2
-    NPU Current: mem_after_exit_disable == mem_after_exec_in_disable
-    """
+    # Aligned with the GPU version: the memory allocated inside the disable()
+    # region is released when the region exits. The NPU disable() implementation
+    # calls torch.npu.empty_cache() on exit, since _npu_releasePool alone does
+    # not return the physical memory to the driver.
     mem_after_exit_disable = get_and_print_npu_memory("After exiting disable")
-    assert mem_after_exit_disable == mem_after_exec_in_disable
+    assert mem_after_exit_disable <= mem_after_pause + 10 * 1024**2
 
     torch_memory_saver.resume()
     mem_after_resume = get_and_print_npu_memory("After resume")
-    delta_expect = mem_after_forward_pass - mem_after_pause
+    # resume() only restores still-live allocations (the model weights here);
+    # the forward-pass temporaries were already freed, so the growth over the
+    # post-disable level is approximately the weights' total size.
+    weights_total = sum(w.nbytes for w in model_weights)
     delta_actual = mem_after_resume - mem_after_exit_disable
-    assert delta_expect - 50 * 1024**2 < delta_actual < delta_expect + 50 * 1024**2
+    assert (
+        weights_total - 50 * 1024**2
+        < delta_actual
+        < weights_total + 50 * 1024**2
+    )
 
     _execute_forward_pass_and_assert(model_weights)
     mem_after_second_forward_pass = get_and_print_npu_memory(
         "After second forward pass"
     )
-    assert (
-        mem_after_resume - 1024**2
-        < mem_after_second_forward_pass
-        < mem_after_resume + 1024**2
-    )
+    # The first forward pass' cached blocks were released by empty_cache() when
+    # exiting disable(), so the second forward pass allocates fresh temporaries
+    # (at least the 1 GiB `ones` tensor plus intermediate results).
+    assert mem_after_second_forward_pass > mem_after_resume + 1024**3
 
     del initial_tensor
 

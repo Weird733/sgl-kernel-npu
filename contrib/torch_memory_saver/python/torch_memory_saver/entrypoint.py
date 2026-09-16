@@ -4,6 +4,7 @@ import os
 from contextlib import contextmanager
 from typing import Optional
 
+import numpy as np
 import torch
 import torch_npu
 
@@ -58,12 +59,31 @@ class TorchMemorySaver:
     def pause(self, tag: Optional[str] = None):
         """Pause memory for specific tag or all memory if tag is None"""
         self._ensure_initialized()
+        # Ensure all async torch_npu ops (e.g. aicpu kernels such as Fill) have
+        # finished before the C++ side unmaps/frees the physical memory; the
+        # driver-side aclrtSynchronizeDevice in C++ does not cover them and an
+        # in-flight kernel would touch freed memory (aicpu exception 507018).
+        torch.npu.synchronize()
         self._impl.pause(tag=tag)
 
     def resume(self, tag: Optional[str] = None):
         """Resume memory for specific tag or all memory if tag is None"""
         self._ensure_initialized()
         self._impl.resume(tag=tag)
+
+    # for compatibility
+    @property
+    def memory_margin_bytes(self):
+        raise NotImplementedError("Only setter is supported")
+
+    @memory_margin_bytes.setter
+    def memory_margin_bytes(self, value: int):
+        self._ensure_initialized()
+        self._impl._binary_wrapper.cdll.set_memory_margin_bytes(value)
+
+    def get_cpu_backup(self, x: torch.Tensor, zero_copy: bool = False):
+        self._ensure_initialized()
+        return self._impl.get_cpu_backup(x, zero_copy=zero_copy)
 
     # for compatibility
     @property
@@ -127,16 +147,24 @@ class _TorchMemorySaverImpl:
 
     @contextmanager
     def _with_region_config(self, tag: str, enable_cpu_backup: bool):
-        assert not self._binary_wrapper.cdll.tms_get_interesting_region()
+        cdll = self._binary_wrapper.cdll
+        orig_tag = cdll.tms_get_current_tag().decode("utf-8")
+        orig_interesting_region = cdll.tms_get_interesting_region()
+        orig_enable_cpu_backup = cdll.tms_get_enable_cpu_backup()
+
         self._binary_wrapper.set_config(
             tag=tag, interesting_region=True, enable_cpu_backup=enable_cpu_backup
         )
         try:
             yield
         finally:
-            assert self._binary_wrapper.cdll.tms_get_interesting_region()
+            assert cdll.tms_get_interesting_region()
+            assert cdll.tms_get_enable_cpu_backup() == enable_cpu_backup
+            assert cdll.tms_get_current_tag().decode("utf-8") == tag
             self._binary_wrapper.set_config(
-                tag=_TAG_DEFAULT, interesting_region=False, enable_cpu_backup=False
+                tag=orig_tag,
+                interesting_region=orig_interesting_region,
+                enable_cpu_backup=orig_enable_cpu_backup,
             )
 
     @contextmanager
@@ -155,12 +183,24 @@ class _TorchMemorySaverImpl:
                 yield
 
             torch.npu.synchronize()
-            # Note that this operation does not release the device memory immediately. The memory will
-            # only be released after the memory region is resumed and empty_cache() is invoked.
+            # Note that this operation does not release the device memory
+            # immediately: _npu_releasePool only returns blocks to the caching
+            # allocator; the physical memory is returned to the driver by the
+            # empty_cache() call in the finally block below.
             torch_npu._C._npu_releasePool(torch.npu.current_device(), pool.id)
             del pool
         finally:
             self._binary_wrapper.cdll.tms_set_interesting_region(True)
+            # Align with GPU version semantics: memory allocated inside the
+            # disable() region is released on exit (on GPU, del pool frees it;
+            # on NPU, _npu_releasePool alone does not, so empty_cache() is
+            # required). Must run AFTER tms_set_interesting_region(True): the
+            # pluggable-allocator free path (tms_torch_free) asserts that the
+            # region is interesting, and empty_cache() frees cached blocks of
+            # all pools, including freed TMS ones. Blocks still referenced by
+            # live tensors (e.g. paused TMS allocations) are not freed by
+            # empty_cache(), so paused address spaces are left intact.
+            torch.npu.empty_cache()
 
     def pause(self, tag: Optional[str]):
         tag_bytes = tag.encode("utf-8") if tag else None
@@ -169,6 +209,34 @@ class _TorchMemorySaverImpl:
     def resume(self, tag: Optional[str]):
         tag_bytes = tag.encode("utf-8") if tag else None
         self._binary_wrapper.cdll.tms_resume(tag_bytes)
+
+    def get_cpu_backup(self, x: torch.Tensor, zero_copy: bool = False):
+        assert x.device.type == "npu", f"{x.device=}"
+        assert x.is_contiguous(), f"{x.shape=} {x.stride=} {x.dtype=}"
+
+        nbytes = x.nbytes
+        gpu_ptr = ctypes.cast(x.data_ptr(), ctypes.POINTER(ctypes.c_uint8))
+        cpu_ptr = self._binary_wrapper.cdll.tms_get_cpu_backup_pointer(
+            gpu_ptr, nbytes
+        )
+        if not cpu_ptr:
+            return None
+
+        np_untyped = np.ctypeslib.as_array(cpu_ptr, shape=(nbytes,))
+        assert np_untyped.dtype == np.uint8, f"{np_untyped.dtype=} {np_untyped.shape=}"
+
+        ans_untyped = torch.from_numpy(np_untyped)
+        ans = ans_untyped.view(x.dtype).view(x.shape)
+
+        # For simplicity and safety
+        if not zero_copy:
+            ans = ans.clone()
+
+        assert ans.device == torch.device("cpu"), f"{ans.device=}"
+        assert ans.dtype == x.dtype, f"{ans.dtype=} {x.dtype=}"
+        assert ans.shape == x.shape, f"{ans.shape=} {x.shape=}"
+        assert ans.stride() == x.stride(), f"{ans.stride=} {x.stride=}"
+        return ans
 
 
 def _sanity_checks():
